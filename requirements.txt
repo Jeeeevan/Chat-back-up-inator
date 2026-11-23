@@ -1,0 +1,8 @@
+PyMuPDF==1.26.5
+pymupdf-fonts==1.0.5
+PySide6==6.10.1
+Pillow==12.0.0
+imageio-ffmpeg==0.6.0
+mutagen==1.47.0
+pytest==8.4.2
+regex==2026.9.29
