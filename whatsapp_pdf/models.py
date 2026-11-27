@@ -12,10 +12,11 @@ class Attachment:
     display_name: str
     path: Path | None = None
     media_type: str = "file"
+    archive_member: str | None = None
 
     @property
     def available(self) -> bool:
-        return self.path is not None and self.path.is_file()
+        return (self.path is not None and self.path.is_file()) or self.archive_member is not None
 
 
 @dataclass(slots=True)

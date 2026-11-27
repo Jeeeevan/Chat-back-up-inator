@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import io
 import os
 import re
 import shutil
@@ -8,13 +9,114 @@ import tempfile
 import zipfile
 from collections.abc import Callable
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import TextIO
 
-from .media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, audio_duration
+from .media import (
+    IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    UnsafeArchiveError,
+    audio_duration,
+    audio_duration_bytes,
+    validate_zip_members,
+)
 from .models import Attachment, Chat, Message
+from .parser import parse_zip_export
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+_STORED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | {".opus", ".m4a", ".mp3", ".aac"}
+_STREAM_CHUNK = 1024 * 1024
+
+
+class ExportCancelledError(Exception):
+    """Raised when the user cancels an in-progress export."""
+
+
+def render_archive_html_zip(
+    archive_path: Path,
+    output_path: Path,
+    participant: str,
+    wallpaper_path: Path,
+    progress: Callable[[int, int], None] | None = None,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+    on_stage: Callable[[str], None] | None = None,
+) -> None:
+    """Build an HTML ZIP directly from a WhatsApp export ZIP without extracting media to disk."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive_path) as source_zip:
+        if on_stage:
+            on_stage("Validating archive…")
+        selected, total_size = validate_zip_members(source_zip)
+        if cancelled and cancelled():
+            raise ExportCancelledError("Export cancelled.")
+        free_space = shutil.disk_usage(output_path.parent.resolve()).free
+        reserve = 512 * 1024 * 1024
+        if total_size + reserve > free_space:
+            needed_gib = (total_size + reserve) / (1024**3)
+            free_gib = free_space / (1024**3)
+            raise UnsafeArchiveError(
+                f"Not enough disk space: {needed_gib:.2f} GiB required, {free_gib:.2f} GiB available"
+            )
+
+        if on_stage:
+            on_stage("Parsing messages…")
+        members = [member for member, _posix in selected]
+        chat = parse_zip_export(source_zip, members)
+        chat.mark_outgoing(participant)
+        if cancelled and cancelled():
+            raise ExportCancelledError("Export cancelled.")
+        aliases = _archive_media_aliases(chat)
+        names = {index: name for index, (name, _member) in aliases.items()}
+        root_name = _archive_root_name(chat, output_path)
+
+        try:
+            with zipfile.ZipFile(
+                output_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
+            ) as dest_zip:
+                if on_stage:
+                    on_stage("Writing HTML…")
+                html_info = zipfile.ZipInfo(f"{root_name}/index.html")
+                html_info.compress_type = zipfile.ZIP_DEFLATED
+                with dest_zip.open(html_info, "w", force_zip64=True) as raw_html:
+                    with io.TextIOWrapper(raw_html, encoding="utf-8", newline="\n") as text_out:
+                        _write_chat_html(
+                            text_out,
+                            chat,
+                            names,
+                            progress,
+                            source_zip=source_zip,
+                            cancelled=cancelled,
+                        )
+
+                if wallpaper_path.is_file():
+                    dest_zip.write(wallpaper_path, f"{root_name}/assets/wallpaper.png")
+
+                if on_stage:
+                    on_stage("Packing media into ZIP…")
+                written: set[str] = set()
+                for name, member_name in aliases.values():
+                    if cancelled and cancelled():
+                        raise ExportCancelledError("Export cancelled.")
+                    if name in written:
+                        continue
+                    written.add(name)
+                    suffix = PurePosixPath(member_name.replace("\\", "/")).suffix.casefold()
+                    info = zipfile.ZipInfo(f"{root_name}/media/{name}")
+                    info.compress_type = (
+                        zipfile.ZIP_STORED if suffix in _STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+                    )
+                    with source_zip.open(member_name) as src, dest_zip.open(
+                        info, "w", force_zip64=True
+                    ) as dst:
+                        while chunk := src.read(_STREAM_CHUNK):
+                            if cancelled and cancelled():
+                                raise ExportCancelledError("Export cancelled.")
+                            dst.write(chunk)
+        except ExportCancelledError:
+            output_path.unlink(missing_ok=True)
+            raise
 
 
 def render_chat_html_zip(
@@ -73,32 +175,47 @@ def _write_chat_folder(
         for name, source in (aliases or {}).values():
             shutil.copyfile(source, media_dir / name)
     html_path = folder / "index.html"
+    with html_path.open("w", encoding="utf-8", newline="\n") as output:
+        _write_chat_html(output, chat, media_index, progress)
+
+
+def _write_chat_html(
+    output: TextIO,
+    chat: Chat,
+    media_index: dict[int, str],
+    progress: Callable[[int, int], None] | None,
+    *,
+    source_zip: zipfile.ZipFile | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> None:
     total = max(len(chat.messages), 1)
     next_visible = _next_visible_indexes(chat)
-    with html_path.open("w", encoding="utf-8", newline="\n") as output:
-        output.write(_page_head(chat))
-        current_date: date | None = None
-        previous: Message | None = None
-        for index, message in enumerate(chat.messages):
-            if progress and (index % 250 == 0 or index + 1 == total):
+    output.write(_page_head(chat))
+    current_date: date | None = None
+    previous: Message | None = None
+    for index, message in enumerate(chat.messages):
+        if index % 250 == 0 or index + 1 == total:
+            if cancelled and cancelled():
+                raise ExportCancelledError("Export cancelled.")
+            if progress:
                 progress(index + 1, total)
-            if not message.has_content():
-                continue
-            if message.timestamp.date() != current_date:
-                if current_date is not None:
-                    output.write("</section>\n")
-                current_date = message.timestamp.date()
-                output.write(_date_section_open(current_date))
-                previous = None
-            grouped = _same_bubble_chain(previous, message)
-            next_index = next_visible[index]
-            nxt = chat.messages[next_index] if next_index is not None else None
-            tailed = not _same_bubble_chain(message, nxt)
-            output.write(_message_html(chat, message, media_index.get(index), grouped, tailed))
-            previous = message
-        if current_date is not None:
-            output.write("</section>\n")
-        output.write(_page_foot())
+        if not message.has_content():
+            continue
+        if message.timestamp.date() != current_date:
+            if current_date is not None:
+                output.write("</section>\n")
+            current_date = message.timestamp.date()
+            output.write(_date_section_open(current_date))
+            previous = None
+        grouped = _same_bubble_chain(previous, message)
+        next_index = next_visible[index]
+        nxt = chat.messages[next_index] if next_index is not None else None
+        tailed = not _same_bubble_chain(message, nxt)
+        output.write(_message_html(chat, message, media_index.get(index), grouped, tailed, source_zip))
+        previous = message
+    if current_date is not None:
+        output.write("</section>\n")
+    output.write(_page_foot())
 
 
 def _next_visible_indexes(chat: Chat) -> list[int | None]:
@@ -120,6 +237,19 @@ def _media_aliases(chat: Chat) -> dict[int, tuple[str, Path]]:
             continue
         name = _unique_media_name(attachment.path.name, used)
         aliases[index] = (name, attachment.path)
+    return aliases
+
+
+def _archive_media_aliases(chat: Chat) -> dict[int, tuple[str, str]]:
+    aliases: dict[int, tuple[str, str]] = {}
+    used: set[str] = set()
+    for index, message in enumerate(chat.messages):
+        attachment = message.attachment
+        if attachment is None or attachment.archive_member is None:
+            continue
+        original = PurePosixPath(attachment.archive_member.replace("\\", "/")).name
+        name = _unique_media_name(original, used)
+        aliases[index] = (name, attachment.archive_member)
     return aliases
 
 
@@ -172,6 +302,7 @@ def _page_head(chat: Chat) -> str:
 <style>{_CSS}</style>
 </head>
 <body>
+{_SVG_SPRITE}
 <div class="phone">
 <header class="header">
   <div class="status-bar">
@@ -185,12 +316,22 @@ def _page_head(chat: Chat) -> str:
       <div class="name">{html.escape(other)}</div>
     </div>
     <div class="header-actions">
+      <button type="button" class="pill action-btn" id="search-toggle" title="Search or jump to date (Ctrl+F)" aria-label="Search messages">{_ICON_SEARCH}</button>
+      <button type="button" class="pill action-btn desktop-only" id="width-toggle" title="Toggle wide desktop view" aria-label="Toggle wide view">{_ICON_EXPAND}</button>
       <span class="pill" aria-hidden="true">{_ICON_VIDEO}</span>
       <span class="pill" aria-hidden="true">{_ICON_CALL}</span>
     </div>
   </div>
+  <div class="search-bar" id="search-bar" hidden>
+    <input type="search" id="search-input" placeholder="Search messages…" autocomplete="off">
+    <span class="search-count" id="search-count"></span>
+    <button type="button" class="sb-btn" id="search-prev" title="Previous match" aria-label="Previous match">▲</button>
+    <button type="button" class="sb-btn" id="search-next" title="Next match" aria-label="Next match">▼</button>
+    <input type="date" id="date-jump" title="Jump to date" aria-label="Jump to date">
+    <button type="button" class="sb-btn" id="search-close" title="Close" aria-label="Close search">✕</button>
+  </div>
 </header>
-<div class="float-date" id="float-date" aria-hidden="true"></div>
+<button type="button" class="float-date" id="float-date" title="Click to jump to a date"></button>
 <main class="messages">
 <div class="thread">
 """
@@ -213,6 +354,13 @@ def _page_foot() -> str:
   <div class="home-indicator" aria-hidden="true"></div>
 </footer>
 </div>
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Image viewer">
+  <button type="button" class="lb-close" id="lb-close" aria-label="Close">✕</button>
+  <button type="button" class="lb-nav lb-prev" id="lb-prev" aria-label="Previous image">‹</button>
+  <img class="lb-img" id="lb-img" alt="">
+  <button type="button" class="lb-nav lb-next" id="lb-next" aria-label="Next image">›</button>
+  <div class="lb-caption" id="lb-caption"></div>
+</div>
 <script>
 (function () {{
   var el = document.getElementById("clock");
@@ -234,20 +382,29 @@ def _page_foot() -> str:
   if (!scroller || !header || !floatDate || !days.length) return;
   var hideTimer = null;
   var lastLabel = "";
+  var scrollRaf = 0;
   function place() {{
     floatDate.style.top = (header.offsetHeight + 8) + "px";
   }}
   function labelForView() {{
     var probe = header.getBoundingClientRect().bottom + 12;
-    var current = days[0];
-    for (var i = 0; i < days.length; i++) {{
-      if (days[i].getBoundingClientRect().top <= probe) current = days[i];
-      else break;
+    var lo = 0;
+    var hi = days.length - 1;
+    var idx = 0;
+    while (lo <= hi) {{
+      var mid = (lo + hi) >> 1;
+      if (days[mid].getBoundingClientRect().top <= probe) {{
+        idx = mid;
+        lo = mid + 1;
+      }} else {{
+        hi = mid - 1;
+      }}
     }}
-    var chip = current.querySelector(".date-chip");
+    var chip = days[idx].querySelector(".date-chip");
     return chip ? chip.textContent : "";
   }}
-  function onScroll() {{
+  function updateFloatDate() {{
+    scrollRaf = 0;
     var label = labelForView();
     if (label && label !== lastLabel) {{
       floatDate.textContent = label;
@@ -261,6 +418,9 @@ def _page_foot() -> str:
     hideTimer = setTimeout(function () {{
       floatDate.classList.remove("show");
     }}, 5000);
+  }}
+  function onScroll() {{
+    if (!scrollRaf) scrollRaf = requestAnimationFrame(updateFloatDate);
   }}
   place();
   window.addEventListener("resize", place);
@@ -281,6 +441,7 @@ def _page_foot() -> str:
   phone.appendChild(bar);
   var dragging = false;
   var dragOffset = 0;
+  var paintRaf = 0;
   function metrics() {{
     var top = header ? header.offsetHeight + 6 : 8;
     var bottom = composer ? composer.offsetHeight + 6 : 8;
@@ -296,11 +457,15 @@ def _page_foot() -> str:
     return {{ track: track, thumbH: thumbH, scrollable: scrollable, maxTop: Math.max(track - thumbH, 0) }};
   }}
   function paint() {{
+    paintRaf = 0;
     var m = metrics();
     thumb.style.height = m.thumbH + "px";
     var progress = m.scrollable > 0 ? scroller.scrollTop / m.scrollable : 0;
     thumb.style.transform = "translateY(" + Math.round(progress * m.maxTop) + "px)";
     bar.hidden = m.scrollable <= 0;
+  }}
+  function schedulePaint() {{
+    if (!paintRaf) paintRaf = requestAnimationFrame(paint);
   }}
   function scrollToThumb(clientY) {{
     var m = metrics();
@@ -308,8 +473,8 @@ def _page_foot() -> str:
     var progress = m.maxTop > 0 ? Math.min(1, Math.max(0, y / m.maxTop)) : 0;
     scroller.scrollTop = progress * m.scrollable;
   }}
-  scroller.addEventListener("scroll", paint, {{ passive: true }});
-  window.addEventListener("resize", paint);
+  scroller.addEventListener("scroll", schedulePaint, {{ passive: true }});
+  window.addEventListener("resize", schedulePaint);
   thumb.addEventListener("pointerdown", function (event) {{
     dragging = true;
     dragOffset = event.clientY - thumb.getBoundingClientRect().top;
@@ -330,6 +495,242 @@ def _page_foot() -> str:
     scrollToThumb(event.clientY);
   }});
   paint();
+}})();
+(function () {{
+  var phone = document.querySelector(".phone");
+  var widthBtn = document.getElementById("width-toggle");
+  if (phone && widthBtn) {{
+    widthBtn.addEventListener("click", function () {{
+      var wide = phone.classList.toggle("wide");
+      widthBtn.classList.toggle("active", wide);
+      window.dispatchEvent(new Event("resize"));
+    }});
+  }}
+}})();
+(function () {{
+  var bar = document.getElementById("search-bar");
+  var toggle = document.getElementById("search-toggle");
+  var input = document.getElementById("search-input");
+  var countEl = document.getElementById("search-count");
+  var prevBtn = document.getElementById("search-prev");
+  var nextBtn = document.getElementById("search-next");
+  var closeBtn = document.getElementById("search-close");
+  var dateInput = document.getElementById("date-jump");
+  var floatDate = document.getElementById("float-date");
+  var days = Array.prototype.slice.call(document.querySelectorAll(".day"));
+  if (!bar || !toggle || !input) return;
+  if (days.length && dateInput) {{
+    dateInput.min = days[0].getAttribute("data-date") || "";
+    dateInput.max = days[days.length - 1].getAttribute("data-date") || "";
+  }}
+  var matches = [];
+  var cursor = -1;
+  var activeRow = null;
+  function clearActive() {{
+    if (activeRow) activeRow.classList.remove("match-active");
+    activeRow = null;
+  }}
+  function openBar(focusDate) {{
+    bar.hidden = false;
+    toggle.classList.add("active");
+    window.dispatchEvent(new Event("resize"));
+    if (focusDate && dateInput) {{
+      dateInput.focus();
+      if (dateInput.showPicker) {{ try {{ dateInput.showPicker(); }} catch (e) {{}} }}
+    }} else {{
+      input.focus();
+      input.select();
+    }}
+  }}
+  function closeBar() {{
+    bar.hidden = true;
+    toggle.classList.remove("active");
+    clearActive();
+    matches = [];
+    cursor = -1;
+    countEl.textContent = "";
+    window.dispatchEvent(new Event("resize"));
+  }}
+  function jumpToMatch(idx) {{
+    clearActive();
+    if (!matches.length) {{
+      countEl.textContent = input.value.trim() ? "0 / 0" : "";
+      return;
+    }}
+    cursor = ((idx % matches.length) + matches.length) % matches.length;
+    var el = matches[cursor];
+    activeRow = el.closest(".row") || el;
+    activeRow.classList.add("match-active");
+    activeRow.scrollIntoView({{ block: "center", behavior: "smooth" }});
+    countEl.textContent = (cursor + 1) + " / " + matches.length;
+  }}
+  function runSearch() {{
+    var q = input.value.trim().toLowerCase();
+    matches = [];
+    cursor = -1;
+    clearActive();
+    if (!q) {{
+      countEl.textContent = "";
+      return;
+    }}
+    var nodes = document.querySelectorAll(".text");
+    for (var i = 0; i < nodes.length; i++) {{
+      if (nodes[i].textContent.toLowerCase().indexOf(q) !== -1) matches.push(nodes[i]);
+    }}
+    jumpToMatch(0);
+  }}
+  var searchTimer = null;
+  input.addEventListener("input", function () {{
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearch, 180);
+  }});
+  input.addEventListener("keydown", function (event) {{
+    if (event.key === "Enter") {{
+      event.preventDefault();
+      if (!matches.length) runSearch();
+      else jumpToMatch(cursor + (event.shiftKey ? -1 : 1));
+    }} else if (event.key === "Escape") {{
+      closeBar();
+    }}
+  }});
+  prevBtn.addEventListener("click", function () {{ jumpToMatch(cursor - 1); }});
+  nextBtn.addEventListener("click", function () {{ jumpToMatch(cursor + 1); }});
+  closeBtn.addEventListener("click", closeBar);
+  toggle.addEventListener("click", function () {{
+    if (bar.hidden) openBar(false);
+    else closeBar();
+  }});
+  if (floatDate) {{
+    floatDate.addEventListener("click", function () {{ openBar(true); }});
+  }}
+  if (dateInput) {{
+    dateInput.addEventListener("change", function () {{
+      var target = dateInput.value;
+      if (!target || !days.length) return;
+      var chosen = days[days.length - 1];
+      for (var i = 0; i < days.length; i++) {{
+        if ((days[i].getAttribute("data-date") || "") >= target) {{
+          chosen = days[i];
+          break;
+        }}
+      }}
+      chosen.scrollIntoView({{ block: "start", behavior: "smooth" }});
+    }});
+  }}
+  document.addEventListener("keydown", function (event) {{
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {{
+      event.preventDefault();
+      openBar(false);
+    }}
+  }});
+}})();
+(function () {{
+  var box = document.getElementById("lightbox");
+  var img = document.getElementById("lb-img");
+  var caption = document.getElementById("lb-caption");
+  var closeBtn = document.getElementById("lb-close");
+  var prevBtn = document.getElementById("lb-prev");
+  var nextBtn = document.getElementById("lb-next");
+  if (!box || !img) return;
+  var links = Array.prototype.slice.call(document.querySelectorAll("a.media.image"));
+  var current = -1;
+  function show(idx) {{
+    if (!links.length) return;
+    current = ((idx % links.length) + links.length) % links.length;
+    var link = links[current];
+    var thumb = link.querySelector("img");
+    img.src = link.getAttribute("href") || "";
+    img.alt = thumb ? thumb.alt : "";
+    caption.textContent = (thumb ? thumb.alt : "") + "  (" + (current + 1) + " / " + links.length + ")";
+    box.hidden = false;
+  }}
+  function hide() {{
+    box.hidden = true;
+    img.removeAttribute("src");
+  }}
+  document.addEventListener("click", function (event) {{
+    var link = event.target.closest ? event.target.closest("a.media.image") : null;
+    if (!link) return;
+    var idx = links.indexOf(link);
+    if (idx === -1) return;
+    event.preventDefault();
+    show(idx);
+  }});
+  closeBtn.addEventListener("click", hide);
+  prevBtn.addEventListener("click", function () {{ show(current - 1); }});
+  nextBtn.addEventListener("click", function () {{ show(current + 1); }});
+  box.addEventListener("click", function (event) {{
+    if (event.target === box) hide();
+  }});
+  document.addEventListener("keydown", function (event) {{
+    if (box.hidden) return;
+    if (event.key === "Escape") hide();
+    else if (event.key === "ArrowLeft") show(current - 1);
+    else if (event.key === "ArrowRight") show(current + 1);
+  }});
+}})();
+(function () {{
+  var cards = document.querySelectorAll(".audio");
+  var activeAudio = null;
+  function fmt(sec) {{
+    if (!isFinite(sec) || sec < 0) return "--:--";
+    var s = Math.round(sec);
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return m + ":" + (r < 10 ? "0" : "") + r;
+  }}
+  for (var i = 0; i < cards.length; i++) {{
+    (function (card) {{
+      var audio = card.querySelector("audio");
+      var durEl = card.querySelector(".audio-duration");
+      if (!audio) return;
+      card.classList.add("custom-audio");
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "audio-play";
+      btn.setAttribute("aria-label", "Play audio");
+      btn.textContent = "▶";
+      var track = document.createElement("div");
+      track.className = "audio-track";
+      var fill = document.createElement("div");
+      fill.className = "audio-fill";
+      track.appendChild(fill);
+      var controls = document.createElement("div");
+      controls.className = "audio-controls";
+      controls.appendChild(btn);
+      controls.appendChild(track);
+      audio.parentNode.insertBefore(controls, audio);
+      var initialDur = durEl ? durEl.textContent : "--:--";
+      function sync() {{
+        var ratio = audio.duration > 0 ? audio.currentTime / audio.duration : 0;
+        fill.style.width = Math.min(100, Math.max(0, ratio * 100)) + "%";
+        if (durEl) {{
+          durEl.textContent = audio.currentTime > 0 ? fmt(audio.currentTime) : (isFinite(audio.duration) ? fmt(audio.duration) : initialDur);
+        }}
+      }}
+      btn.addEventListener("click", function () {{
+        if (audio.paused) {{
+          if (activeAudio && activeAudio !== audio) activeAudio.pause();
+          activeAudio = audio;
+          audio.play();
+        }} else {{
+          audio.pause();
+        }}
+      }});
+      audio.addEventListener("play", function () {{ btn.textContent = "❚❚"; }});
+      audio.addEventListener("pause", function () {{ btn.textContent = "▶"; }});
+      audio.addEventListener("ended", function () {{ btn.textContent = "▶"; fill.style.width = "0%"; if (durEl) durEl.textContent = isFinite(audio.duration) ? fmt(audio.duration) : initialDur; }});
+      audio.addEventListener("timeupdate", sync);
+      audio.addEventListener("loadedmetadata", sync);
+      track.addEventListener("click", function (event) {{
+        if (!isFinite(audio.duration) || audio.duration <= 0) return;
+        var rect = track.getBoundingClientRect();
+        var ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+        audio.currentTime = ratio * audio.duration;
+        sync();
+      }});
+    }})(cards[i]);
+  }}
 }})();
 </script>
 </body>
@@ -368,6 +769,7 @@ def _message_html(
     media_name: str | None,
     grouped: bool,
     tailed: bool,
+    source_zip: zipfile.ZipFile | None = None,
 ) -> str:
     if message.kind == "encryption":
         return (
@@ -398,11 +800,9 @@ def _message_html(
     )
     body = []
     if message.attachment:
-        body.append(_attachment_html(message, media_name))
+        body.append(_attachment_html(message, media_name, source_zip))
     if message.text.strip():
         body.append(f'<div class="text">{_format_text(message.text)}</div>')
-    if not body:
-        body.append('<div class="text empty"></div>')
     time_label = html.escape(_format_clock(message.timestamp))
     ticks = _TICKS if message.is_outgoing else ""
     tail_svg = _TAIL_SVG if tailed else ""
@@ -449,7 +849,11 @@ def _call_html(message: Message, grouped: bool, tailed: bool) -> str:
     )
 
 
-def _attachment_html(message: Message, media_name: str | None) -> str:
+def _attachment_html(
+    message: Message,
+    media_name: str | None,
+    source_zip: zipfile.ZipFile | None = None,
+) -> str:
     attachment = message.attachment
     assert attachment is not None
     kind = attachment.media_type
@@ -471,7 +875,14 @@ def _attachment_html(message: Message, media_name: str | None) -> str:
             f'<a href="{href}">Open video</a></video></div>'
         )
     if kind == "audio":
-        duration = audio_duration(attachment.path) if attachment.path else "--:--"
+        if attachment.path:
+            duration = audio_duration(attachment.path)
+        elif source_zip is not None and attachment.archive_member is not None:
+            duration = audio_duration_bytes(
+                source_zip.read(attachment.archive_member), attachment.display_name
+            )
+        else:
+            duration = "--:--"
         initial = next(
             (character.upper() for character in (message.sender or "?") if character.isalnum()),
             "A",
@@ -516,21 +927,22 @@ def _multiline(text: str) -> str:
     return html.escape(text).replace("\n", "<br>")
 
 
-# WhatsApp tail: small right-triangle on a slightly flattened bottom corner.
-_TAIL_SVG = (
-    '<svg class="tail-mark" viewBox="0 0 7 9" width="7" height="9" aria-hidden="true">'
-    '<path d="M0 0L7 9H0Z"/></svg>'
-)
-_TICKS = (
-    '<span class="ticks" aria-hidden="true">'
-    '<svg viewBox="0 0 16 11">'
+# Shared inline SVG symbols to avoid repeating paths on every bubble.
+_SVG_SPRITE = (
+    '<svg class="sprite" aria-hidden="true">'
+    '<symbol id="ic-tail" viewBox="0 0 7 9"><path d="M0 0L7 9H0Z"/></symbol>'
+    '<symbol id="ic-ticks" viewBox="0 0 16 11">'
     '<path fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" d="M1 6.1 4.2 9.2 10.4 1.8"/>'
     '<path fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" d="M5.4 6.1 8.6 9.2 14.8 1.8"/>'
-    '</svg></span>'
+    "</symbol></svg>"
 )
+_TAIL_SVG = '<svg class="tail-mark" aria-hidden="true"><use href="#ic-tail"/></svg>'
+_TICKS = '<span class="ticks" aria-hidden="true"><svg><use href="#ic-ticks"/></svg></span>'
 _ICON_BACK = """<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M14.5 5 7 12.5 14.5 20"/></svg>"""
 _ICON_VIDEO = """<svg viewBox="0 0 24 24"><rect x="2.5" y="6.5" width="13.5" height="11" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="currentColor" d="M17.2 10.2 22 7.6v8.8l-4.8-2.6z"/></svg>"""
 _ICON_CALL = """<svg viewBox="0 0 24 24"><path fill="currentColor" d="M7.1 3.6c.4-.4 1.1-.4 1.5 0l1.7 1.7c.4.4.5 1 .2 1.5L9.4 9.2c1.5 2.4 3.3 4.1 5.6 5.5l2.3-1.1c.5-.3 1.1-.2 1.5.2l1.7 1.7c.4.4.4 1.1 0 1.5l-1.3 1.3c-.7.7-1.7 1-2.7.7C11.4 16.8 7.3 12.8 5.1 7.6c-.3-1 0-2 .7-2.7z"/></svg>"""
+_ICON_SEARCH = """<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="m15.2 15.2 4.3 4.3"/></svg>"""
+_ICON_EXPAND = """<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>"""
 _ICON_PLUS = """<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" d="M12 5v14M5 12h14"/></svg>"""
 _ICON_STICKER = """<svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="9" cy="10" r="1.1" fill="currentColor"/><circle cx="15" cy="10" r="1.1" fill="currentColor"/><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M8.2 14.4c1.2 1.4 2.4 2 3.8 2s2.6-.6 3.8-2"/></svg>"""
 _ICON_CAM = """<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M4 8.2h3.1l1.4-2.4h7l1.4 2.4H20a1.6 1.6 0 0 1 1.6 1.6v8.4A1.6 1.6 0 0 1 20 20H4a1.6 1.6 0 0 1-1.6-1.6V9.8A1.6 1.6 0 0 1 4 8.2z"/><circle cx="12" cy="13.6" r="3.3" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>"""
@@ -555,6 +967,7 @@ _CSS = """
   --missed: #f15c6d;
 }
 * { box-sizing: border-box; }
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
 html, body {
   margin: 0;
   height: 100%;
@@ -576,6 +989,25 @@ html, body {
   flex-direction: column;
   background: var(--bg);
   overflow: hidden;
+  transition: max-width 0.2s ease;
+}
+.phone.wide {
+  max-width: 780px;
+}
+@media (min-width: 520px) {
+  body {
+    background: radial-gradient(circle at top, #13202a 0%, #05080b 70%);
+  }
+  .phone {
+    height: calc(100dvh - 24px);
+    margin: 12px auto;
+    border-radius: 24px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+  }
+}
+@media (max-width: 519px) {
+  .desktop-only { display: none !important; }
 }
 .header, .composer {
   position: absolute;
@@ -640,8 +1072,54 @@ html, body {
   background: rgba(255, 255, 255, 0.12);
   color: #f2f2f7;
   display: grid; place-items: center;
+  border: none;
+  padding: 0;
 }
 .pill svg { width: 20px; height: 20px; }
+.action-btn {
+  width: 34px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.action-btn:hover { background: rgba(255, 255, 255, 0.22); }
+.action-btn.active { background: var(--accent); color: #0b141a; }
+.search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.search-bar[hidden] { display: none; }
+.search-bar input[type="search"], .search-bar input[type="date"] {
+  background: var(--field);
+  color: var(--text);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 13px;
+  color-scheme: dark;
+}
+.search-bar input[type="search"] { flex: 1; min-width: 0; }
+.search-bar input[type="date"] { width: 122px; flex: 0 0 auto; }
+.search-bar input:focus { outline: none; border-color: var(--accent); }
+.search-count { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.sb-btn {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  border: none;
+  border-radius: 8px;
+  width: 26px;
+  height: 26px;
+  cursor: pointer;
+  font-size: 12px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+}
+.sb-btn:hover { background: rgba(255, 255, 255, 0.2); }
 .messages {
   flex: 1;
   min-height: 0;
@@ -704,8 +1182,11 @@ html, body {
   top: 88px;
   z-index: 3;
   margin: 0;
+  border: none;
+  font-family: inherit;
   transform: translateX(-50%);
   pointer-events: none;
+  cursor: pointer;
   white-space: nowrap;
   opacity: 0;
   visibility: hidden;
@@ -714,7 +1195,11 @@ html, body {
 .float-date.show {
   opacity: 1;
   visibility: visible;
+  pointer-events: auto;
   transition: opacity 0.45s ease, visibility 0s;
+}
+.row.match-active .bubble {
+  box-shadow: 0 0 0 2px var(--accent);
 }
 .notice.encryption {
   color: var(--notice);
@@ -765,7 +1250,6 @@ html, body {
 }
 .sender { color: #64d2ff; font-size: 13px; font-weight: 600; margin-bottom: 2px; }
 .text { display: inline; white-space: pre-wrap; overflow-wrap: anywhere; }
-.text.empty { display: none; }
 .link { color: var(--link); text-decoration: none; }
 .meta {
   float: right;
@@ -813,7 +1297,91 @@ html, body {
   font-size: 20px; font-weight: 700; flex: 0 0 auto;
 }
 .audio audio { width: 150px; height: 32px; }
-.audio-duration { color: var(--muted); font-size: 12px; }
+.audio.custom-audio audio { display: none; }
+.audio-controls {
+  flex: 1;
+  min-width: 120px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.audio-play {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.16);
+  color: #f2f2f7;
+  cursor: pointer;
+  font-size: 12px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+}
+.audio-play:hover { background: rgba(255, 255, 255, 0.26); }
+.audio-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.2);
+  overflow: hidden;
+  cursor: pointer;
+}
+.audio-fill {
+  width: 0%;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 4px;
+}
+.audio-duration { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  background: rgba(0, 0, 0, 0.92);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 56px;
+}
+.lightbox[hidden] { display: none; }
+.lb-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.7);
+}
+.lb-close, .lb-nav {
+  position: fixed;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.lb-close { top: 16px; right: 16px; width: 38px; height: 38px; font-size: 18px; }
+.lb-nav { top: 50%; transform: translateY(-50%); width: 42px; height: 42px; font-size: 26px; }
+.lb-prev { left: 16px; }
+.lb-next { right: 16px; }
+.lb-close:hover, .lb-nav:hover { background: rgba(255, 255, 255, 0.28); }
+.lb-caption {
+  position: fixed;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: #d1d1d6;
+  font-size: 13px;
+  background: rgba(0, 0, 0, 0.6);
+  padding: 5px 12px;
+  border-radius: 12px;
+  max-width: 85vw;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .file {
   display: block;
   min-width: 210px;

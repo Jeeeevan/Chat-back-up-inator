@@ -8,11 +8,7 @@ from whatsapp_pdf.models import Attachment, Chat, Message
 from whatsapp_pdf.renderer import PAGE_HEIGHT, PAGE_MARGIN, PAGE_WIDTH, render_chat_pdf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-WALLPAPER = PROJECT_ROOT / "Assets" / (
-    "68747470733a2f2f7765622e77686174736170702e636f6d2f696d672f"
-    "62672d636861742d74696c652d6461726b5f613462653531326537313935"
-    "62366237333364393131306234303866303735642e706e67.png"
-)
+WALLPAPER = PROJECT_ROOT / "Assets" / "background.png"
 
 
 def test_pdf_has_selectable_text_and_attachment(tmp_path: Path) -> None:

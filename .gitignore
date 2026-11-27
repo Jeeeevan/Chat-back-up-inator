@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 *.pdf
 *.zip
+*.epub
 build/
 dist/
 output/

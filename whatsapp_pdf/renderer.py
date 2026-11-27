@@ -5,7 +5,8 @@ import math
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
@@ -43,6 +44,13 @@ class _Fonts:
     emoji: pymupdf.Font | None
     body_buffer: bytes | None
     emoji_path: str | None
+    emoji_docs: dict[str, pymupdf.Document | None] = field(default_factory=dict)
+
+    def close(self) -> None:
+        for doc in self.emoji_docs.values():
+            if doc is not None:
+                doc.close()
+        self.emoji_docs.clear()
 
 
 @dataclass(slots=True)
@@ -73,6 +81,30 @@ class _TextLine:
         return "".join(run.text for run in self.runs)
 
 
+def _build_preview_cache(chat: Chat) -> dict[Path, bytes | None]:
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for message in chat.messages:
+        attachment = message.attachment
+        if (
+            attachment is None
+            or not attachment.available
+            or attachment.path is None
+            or attachment.media_type not in {"image", "video"}
+            or attachment.path in seen
+        ):
+            continue
+        seen.add(attachment.path)
+        paths.append(attachment.path)
+    if not paths:
+        return {}
+    if len(paths) == 1:
+        return {paths[0]: make_preview(paths[0])}
+    workers = min(4, os.cpu_count() or 2, len(paths))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(zip(paths, pool.map(make_preview, paths)))
+
+
 def render_chat_pdf(
     chat: Chat,
     output_path: Path,
@@ -80,42 +112,46 @@ def render_chat_pdf(
     progress: Callable[[int, int], None] | None = None,
 ) -> None:
     fonts = _load_fonts()
+    previews = _build_preview_cache(chat)
     document = pymupdf.open()
-    state = _new_page(document, wallpaper_path, fonts)
-    current_date: date | None = None
+    try:
+        state = _new_page(document, wallpaper_path, fonts)
+        current_date: date | None = None
 
-    for index, message in enumerate(chat.messages):
-        if not message.has_content():
+        for index, message in enumerate(chat.messages):
+            if not message.has_content():
+                if progress:
+                    progress(index + 1, len(chat.messages))
+                continue
+            if message.timestamp.date() != current_date:
+                current_date = message.timestamp.date()
+                state = _ensure_room(document, state, 36, wallpaper_path, fonts)
+                _draw_date_chip(state, current_date, fonts)
+            if message.kind == "encryption":
+                state = _draw_encryption_notice(document, state, message, wallpaper_path, fonts)
+            elif message.kind == "call":
+                state = _draw_call_message(document, state, message, wallpaper_path, fonts)
+            elif message.kind == "system":
+                state = _draw_system_message(document, state, message, wallpaper_path, fonts)
+            else:
+                state = _draw_chat_message(document, state, message, wallpaper_path, fonts, previews)
             if progress:
                 progress(index + 1, len(chat.messages))
-            continue
-        if message.timestamp.date() != current_date:
-            current_date = message.timestamp.date()
-            state = _ensure_room(document, state, 36, wallpaper_path, fonts)
-            _draw_date_chip(state, current_date, fonts)
-        if message.kind == "encryption":
-            state = _draw_encryption_notice(document, state, message, wallpaper_path, fonts)
-        elif message.kind == "call":
-            state = _draw_call_message(document, state, message, wallpaper_path, fonts)
-        elif message.kind == "system":
-            state = _draw_system_message(document, state, message, wallpaper_path, fonts)
-        else:
-            state = _draw_chat_message(document, state, message, wallpaper_path, fonts)
-        if progress:
-            progress(index + 1, len(chat.messages))
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    document.set_metadata(
-        {
-            "title": chat.title,
-            "subject": "WhatsApp chat export",
-            "creator": "WhatsApp Chat PDF Exporter",
-            "producer": f"PyMuPDF {pymupdf.VersionBind}",
-            "keywords": "Emoji artwork: Twemoji by jdecked, licensed CC-BY 4.0",
-        }
-    )
-    document.save(output_path, garbage=4, deflate=True, clean=True)
-    document.close()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        document.set_metadata(
+            {
+                "title": chat.title,
+                "subject": "WhatsApp chat export",
+                "creator": "WhatsApp Chat PDF Exporter",
+                "producer": f"PyMuPDF {pymupdf.VersionBind}",
+                "keywords": "Emoji artwork: Twemoji by jdecked, licensed CC-BY 4.0",
+            }
+        )
+        document.save(output_path, garbage=4, deflate=True, clean=True)
+    finally:
+        document.close()
+        fonts.close()
 
 
 def _load_fonts() -> _Fonts:
@@ -353,10 +389,13 @@ def _draw_chat_message(
     message: Message,
     wallpaper: Path,
     fonts: _Fonts,
+    previews: dict[Path, bytes | None] | None = None,
 ) -> _PageState:
     text_width = MAX_BUBBLE_WIDTH - 28
     lines = _wrap_message_text(message.text, text_width, fonts, FONT_SIZE) if message.text else []
-    attachment_layout = _layout_attachment(message.attachment) if message.attachment else None
+    attachment_layout = (
+        _layout_attachment(message.attachment, previews) if message.attachment else None
+    )
     attachment_height = attachment_layout.height + 10 if attachment_layout else 0.0
     sender_height = 15.0 if message.sender and not message.is_outgoing else 0.0
     fixed_height = 16 + sender_height + attachment_height + 18
@@ -429,10 +468,19 @@ def _draw_chat_message(
     return state
 
 
-def _layout_attachment(attachment: Attachment) -> _AttachmentLayout:
+def _layout_attachment(
+    attachment: Attachment,
+    previews: dict[Path, bytes | None] | None = None,
+) -> _AttachmentLayout:
     if attachment.media_type == "audio":
         return _AttachmentLayout(width=350.0, height=82.0, preview=None)
-    preview = make_preview(attachment.path) if attachment.available and attachment.path else None
+    if attachment.available and attachment.path:
+        if previews is not None and attachment.path in previews:
+            preview = previews[attachment.path]
+        else:
+            preview = make_preview(attachment.path)
+    else:
+        preview = None
     if not preview:
         return _AttachmentLayout(width=294.0, height=180.0, preview=None)
     try:
@@ -640,7 +688,8 @@ def _wrap_rich_text(
             for token in re.findall(r"\s+|\S+", source.text):
                 if token.isspace():
                     if line.runs:
-                        line_width = _append_text_run(line, token, source.url, fonts, size, line_width)
+                        space_width = _measure(token, fonts, size)
+                        line_width = _append_text_run(line, token, source.url, space_width, line_width)
                     continue
                 token_width = _measure(token, fonts, size)
                 if line.runs and line_width + token_width > width:
@@ -648,6 +697,9 @@ def _wrap_rich_text(
                     lines.append(line)
                     line = _TextLine([])
                     line_width = 0.0
+                if token_width <= width:
+                    line_width = _append_text_run(line, token, source.url, token_width, line_width)
+                    continue
                 for cluster in graphemes(token):
                     cluster_width = _measure(cluster, fonts, size)
                     if line.runs and line_width + cluster_width > width:
@@ -656,7 +708,7 @@ def _wrap_rich_text(
                         line = _TextLine([])
                         line_width = 0.0
                     line_width = _append_text_run(
-                        line, cluster, source.url, fonts, size, line_width,
+                        line, cluster, source.url, cluster_width, line_width,
                     )
         _trim_line_end(line)
         lines.append(line)
@@ -682,15 +734,14 @@ def _append_text_run(
     line: _TextLine,
     text: str,
     url: str | None,
-    fonts: _Fonts,
-    size: float,
+    text_width: float,
     current_width: float,
 ) -> float:
     if line.runs and line.runs[-1].url == url:
         line.runs[-1].text += text
     else:
         line.runs.append(_TextRun(text, url))
-    return current_width + _measure(text, fonts, size)
+    return current_width + text_width
 
 
 def _trim_line_end(line: _TextLine) -> None:
@@ -789,6 +840,15 @@ def _twemoji_pdf(cluster: str) -> bytes | None:
         return None
 
 
+def _emoji_doc(cluster: str, fonts: _Fonts) -> pymupdf.Document | None:
+    if cluster in fonts.emoji_docs:
+        return fonts.emoji_docs[cluster]
+    emoji_pdf = _twemoji_pdf(cluster)
+    doc = pymupdf.open(stream=emoji_pdf, filetype="pdf") if emoji_pdf is not None else None
+    fonts.emoji_docs[cluster] = doc
+    return doc
+
+
 def _insert_runs(
     page: pymupdf.Page,
     point: pymupdf.Point,
@@ -805,20 +865,19 @@ def _insert_runs(
         if font_name == "Twemoji":
             icon_size = size * 1.15
             for cluster in graphemes(run):
-                emoji_pdf = _twemoji_pdf(cluster)
-                if emoji_pdf is not None:
-                    with pymupdf.open(stream=emoji_pdf, filetype="pdf") as source:
-                        page.show_pdf_page(
-                            pymupdf.Rect(
-                                x,
-                                point.y - size * 0.9,
-                                x + icon_size,
-                                point.y - size * 0.9 + icon_size,
-                            ),
-                            source,
-                            keep_proportion=True,
-                            overlay=True,
-                        )
+                source = _emoji_doc(cluster, fonts)
+                if source is not None:
+                    page.show_pdf_page(
+                        pymupdf.Rect(
+                            x,
+                            point.y - size * 0.9,
+                            x + icon_size,
+                            point.y - size * 0.9 + icon_size,
+                        ),
+                        source,
+                        keep_proportion=True,
+                        overlay=True,
+                    )
                 else:
                     fallback_name = "ChatEmoji" if fonts.emoji_path else (
                         "ChatBody" if fonts.body_buffer else "helv"

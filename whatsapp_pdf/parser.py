@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 from .media import classify_media
@@ -57,8 +58,52 @@ def find_chat_file(root: Path) -> Path:
 def parse_export(root: Path, chat_file: Path | None = None) -> Chat:
     chat_file = chat_file or find_chat_file(root)
     text = _read_text(chat_file)
-    date_orders = _detect_date_orders(text)
     media_index = _build_media_index(root, exclude=chat_file)
+    return _parse_chat_text(
+        text,
+        media_index=media_index,
+        member_index=None,
+        source_name=chat_file.name,
+        title=_title_from_filename(chat_file),
+    )
+
+
+def parse_zip_export(
+    archive: zipfile.ZipFile,
+    members: list[zipfile.ZipInfo],
+) -> Chat:
+    """Parse a WhatsApp export directly from an open ZipFile without extracting media."""
+    txt_members = [m for m in members if not m.is_dir() and m.filename.casefold().endswith(".txt")]
+    if not txt_members:
+        raise FileNotFoundError("No chat TXT file was found in the export")
+
+    def score(member: zipfile.ZipInfo) -> tuple[int, int]:
+        name = PurePosixPath(member.filename.replace("\\", "/")).name.casefold()
+        preferred = int(name == "_chat.txt") * 4 + int("whatsapp chat" in name) * 3 + int("chat" in name)
+        return preferred, member.file_size
+
+    chat_member = max(txt_members, key=score)
+    text = _decode_bytes(archive.read(chat_member))
+    member_index = _build_zip_media_index(members, exclude=chat_member.filename)
+    chat_name = PurePosixPath(chat_member.filename.replace("\\", "/")).name
+    return _parse_chat_text(
+        text,
+        media_index=None,
+        member_index=member_index,
+        source_name=chat_name,
+        title=_title_from_filename(Path(chat_name)),
+    )
+
+
+def _parse_chat_text(
+    text: str,
+    *,
+    media_index: dict[str, Path] | None,
+    member_index: dict[str, str] | None,
+    source_name: str,
+    title: str,
+) -> Chat:
+    date_orders = _detect_date_orders(text)
     messages: list[Message] = []
     current: Message | None = None
 
@@ -67,7 +112,7 @@ def parse_export(root: Path, chat_file: Path | None = None) -> Chat:
         match = _IOS_LINE.match(line) or _ANDROID_LINE.match(line)
         if match:
             if current is not None:
-                _finalize_message(current, media_index)
+                _finalize_message(current, media_index, member_index)
                 messages.append(current)
             style = "ios" if line.startswith("[") else "android"
             timestamp = _parse_timestamp(match["date"], match["time"], date_orders[style])
@@ -77,18 +122,20 @@ def parse_export(root: Path, chat_file: Path | None = None) -> Chat:
             current.text += ("\n" if current.text else "") + line
 
     if current is not None:
-        _finalize_message(current, media_index)
+        _finalize_message(current, media_index, member_index)
         messages.append(current)
     if not messages:
         raise ValueError("The TXT file does not contain recognizable WhatsApp messages")
 
     participants = sorted({message.sender for message in messages if message.sender}, key=str.casefold)
-    title = _title_from_filename(chat_file)
-    return Chat(messages=messages, participants=participants, title=title, source_name=chat_file.name)
+    return Chat(messages=messages, participants=participants, title=title, source_name=source_name)
 
 
 def _read_text(path: Path) -> str:
-    raw = path.read_bytes()
+    return _decode_bytes(path.read_bytes())
+
+
+def _decode_bytes(raw: bytes) -> str:
     for encoding in ("utf-8-sig", "utf-16", "cp1252"):
         try:
             return raw.decode(encoding)
@@ -161,11 +208,27 @@ def _build_media_index(root: Path, exclude: Path) -> dict[str, Path]:
     return index
 
 
+def _build_zip_media_index(members: list[zipfile.ZipInfo], exclude: str) -> dict[str, str]:
+    index: dict[str, str] = {}
+    for member in members:
+        if member.is_dir() or member.filename == exclude:
+            continue
+        name = PurePosixPath(member.filename.replace("\\", "/")).name
+        keys = {name.casefold(), unquote(name).casefold(), _normalized_name(name)}
+        for key in keys:
+            index.setdefault(key, member.filename)
+    return index
+
+
 def _normalized_name(name: str) -> str:
     return unicodedata.normalize("NFKC", unquote(name)).strip().casefold()
 
 
-def _finalize_message(message: Message, media_index: dict[str, Path]) -> None:
+def _finalize_message(
+    message: Message,
+    media_index: dict[str, Path] | None,
+    member_index: dict[str, str] | None = None,
+) -> None:
     filename: str | None = None
     marker = _ATTACHED.search(message.text) or _FILE_ATTACHED.search(message.text)
     if marker:
@@ -179,11 +242,15 @@ def _finalize_message(message: Message, media_index: dict[str, Path]) -> None:
                 filename = filename.strip()
             message.text = ""
     if filename:
-        path = media_index.get(filename.casefold()) or media_index.get(_normalized_name(filename))
+        folded = filename.casefold()
+        normalized = _normalized_name(filename)
+        path = (media_index.get(folded) or media_index.get(normalized)) if media_index is not None else None
+        member = (member_index.get(folded) or member_index.get(normalized)) if member_index is not None else None
         message.attachment = Attachment(
             display_name=filename,
             path=path,
             media_type=classify_media(filename),
+            archive_member=member,
         )
     lowered = message.text.strip().casefold()
     if _ENCRYPTION_NOTICE.fullmatch(message.text.strip()):

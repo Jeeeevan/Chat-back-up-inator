@@ -4,15 +4,16 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from whatsapp_pdf.html_export import render_chat_html_folder, render_chat_html_zip
+from whatsapp_pdf.html_export import (
+    ExportCancelledError,
+    render_archive_html_zip,
+    render_chat_html_folder,
+    render_chat_html_zip,
+)
 from whatsapp_pdf.models import Attachment, Chat, Message
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-WALLPAPER = PROJECT_ROOT / "Assets" / (
-    "68747470733a2f2f7765622e77686174736170702e636f6d2f696d672f"
-    "62672d636861742d74696c652d6461726b5f613462653531326537313935"
-    "62366237333364393131306234303866303735642e706e67.png"
-)
+WALLPAPER = PROJECT_ROOT / "Assets" / "background.png"
 
 
 def _sample_chat(tmp_path: Path) -> Chat:
@@ -201,4 +202,57 @@ def test_in_chat_and_floating_date_chip(tmp_path: Path) -> None:
     assert "27 October 2026" in page
     assert "floatDate.classList.add" in page
     assert ", 5000)" in page
+
+
+def test_archive_html_zip_streams_media_and_uses_svg_sprites(tmp_path: Path) -> None:
+    photo = tmp_path / "photo.jpg"
+    Image.new("RGB", (120, 120), (30, 140, 90)).save(photo)
+    source_zip = tmp_path / "WhatsApp Chat - Friend.zip"
+    with ZipFile(source_zip, "w") as zf:
+        zf.writestr(
+            "_chat.txt",
+            "[26/10/26, 11:00:00 AM] Friend: Hey there\n"
+            "[26/10/26, 11:01:00 AM] Me: First reply\n"
+            "[26/10/26, 11:01:10 AM] Me: \u200e<attached: photo.jpg>\n"
+            "[26/10/26, 11:02:00 AM] Me: \u200eimage omitted\n",
+        )
+        zf.write(photo, "photo.jpg")
+
+    output_zip = tmp_path / "WhatsApp Chat - Friend.html.zip"
+    render_archive_html_zip(source_zip, output_zip, "Me", WALLPAPER)
+
+    with ZipFile(output_zip) as zipped:
+        names = zipped.namelist()
+        html_name = next(name for name in names if name.endswith("index.html"))
+        photo_name = next(name for name in names if name.endswith("media/photo.jpg"))
+        page = zipped.read(html_name).decode("utf-8")
+        assert zipped.read(photo_name) == photo.read_bytes()
+        assert '<symbol id="ic-ticks"' in page
+        assert '<symbol id="ic-tail"' in page
+        assert page.count('href="#ic-ticks"') == 2
+        assert page.count('href="#ic-tail"') == 2
+        assert page.count('d="M0 0L7 9H0Z"') == 1
+        assert 'src="media/photo.jpg"' in page
+        assert "requestAnimationFrame" in page
+        assert 'id="search-bar"' in page
+        assert 'id="date-jump"' in page
+        assert 'id="lightbox"' in page
+        assert 'id="width-toggle"' in page
+        assert "custom-audio" in page
+
+
+def test_archive_html_zip_cleans_up_when_cancelled(tmp_path: Path) -> None:
+    source_zip = tmp_path / "chat.zip"
+    with ZipFile(source_zip, "w") as zf:
+        zf.writestr("_chat.txt", "[26/10/26, 11:00:00 AM] Friend: Hey\n")
+    output_zip = tmp_path / "chat.html.zip"
+
+    try:
+        render_archive_html_zip(source_zip, output_zip, "Friend", WALLPAPER, cancelled=lambda: True)
+    except ExportCancelledError:
+        pass
+    else:
+        raise AssertionError("Expected ExportCancelledError")
+
+    assert not output_zip.exists()
 

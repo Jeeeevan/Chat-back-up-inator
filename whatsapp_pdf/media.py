@@ -39,6 +39,45 @@ def classify_media(filename: str) -> str:
     return "file"
 
 
+def validate_zip_members(
+    archive: zipfile.ZipFile,
+    *,
+    max_files: int = 10_000,
+    max_total_size: int = 16 * 1024 * 1024 * 1024,
+    max_ratio: int = 250,
+    include: Callable[[zipfile.ZipInfo], bool] | None = None,
+) -> tuple[list[tuple[zipfile.ZipInfo, PurePosixPath]], int]:
+    """Validate archive entries against path traversal and zip bombs."""
+    members = archive.infolist()
+    if len(members) > max_files:
+        raise UnsafeArchiveError(f"Archive contains more than {max_files:,} entries")
+
+    selected: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
+    total_size = 0
+    for member in members:
+        name = member.filename.replace("\\", "/")
+        posix = PurePosixPath(name)
+        if posix.is_absolute() or ".." in posix.parts or (posix.parts and ":" in posix.parts[0]):
+            raise UnsafeArchiveError(f"Unsafe archive path: {member.filename}")
+        if member.is_dir() or (include is not None and not include(member)):
+            continue
+
+        total_size += member.file_size
+        if total_size > max_total_size:
+            limit_gib = max_total_size / (1024**3)
+            total_gib = total_size / (1024**3)
+            raise UnsafeArchiveError(
+                f"Archive expands to {total_gib:.2f} GiB, above the {limit_gib:.0f} GiB safety limit"
+            )
+        if member.compress_size == 0:
+            if member.file_size > 0:
+                raise UnsafeArchiveError(f"Suspicious compressed entry: {member.filename}")
+        elif member.file_size / member.compress_size > max_ratio:
+            raise UnsafeArchiveError(f"Suspicious compression ratio: {member.filename}")
+        selected.append((member, posix))
+    return selected, total_size
+
+
 def safe_extract_zip(
     archive_path: Path,
     destination: Path,
@@ -52,35 +91,15 @@ def safe_extract_zip(
     destination = destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
-    selected: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
 
     with zipfile.ZipFile(archive_path) as archive:
-        members = archive.infolist()
-        if len(members) > max_files:
-            raise UnsafeArchiveError(f"Archive contains more than {max_files:,} entries")
-
-        total_size = 0
-        for member in members:
-            name = member.filename.replace("\\", "/")
-            posix = PurePosixPath(name)
-            if posix.is_absolute() or ".." in posix.parts or (posix.parts and ":" in posix.parts[0]):
-                raise UnsafeArchiveError(f"Unsafe archive path: {member.filename}")
-            if member.is_dir() or (include is not None and not include(member)):
-                continue
-
-            total_size += member.file_size
-            if total_size > max_total_size:
-                limit_gib = max_total_size / (1024**3)
-                total_gib = total_size / (1024**3)
-                raise UnsafeArchiveError(
-                    f"Archive expands to {total_gib:.2f} GiB, above the {limit_gib:.0f} GiB safety limit"
-                )
-            if member.compress_size == 0:
-                if member.file_size > 0:
-                    raise UnsafeArchiveError(f"Suspicious compressed entry: {member.filename}")
-            elif member.file_size / member.compress_size > max_ratio:
-                raise UnsafeArchiveError(f"Suspicious compression ratio: {member.filename}")
-            selected.append((member, posix))
+        selected, total_size = validate_zip_members(
+            archive,
+            max_files=max_files,
+            max_total_size=max_total_size,
+            max_ratio=max_ratio,
+            include=include,
+        )
 
         free_space = shutil.disk_usage(destination).free
         reserve = 512 * 1024 * 1024
@@ -127,13 +146,28 @@ def audio_duration(path: Path) -> str:
         from mutagen import File as open_audio
 
         media = open_audio(path)
-        seconds = round(float(media.info.length)) if media is not None and media.info else 0
-        if seconds <= 0:
-            return "--:--"
-        minutes, remainder = divmod(seconds, 60)
-        return f"{minutes}:{remainder:02d}"
+        return _format_audio_length(media)
     except (AttributeError, OSError, TypeError, ValueError):
         return "--:--"
+
+
+def audio_duration_bytes(data: bytes, filename: str) -> str:
+    try:
+        from mutagen import File as open_audio
+
+        media = open_audio(io.BytesIO(data), filename=filename)
+        return _format_audio_length(media)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return "--:--"
+
+
+def _format_audio_length(media: object) -> str:
+    info = getattr(media, "info", None)
+    seconds = round(float(info.length)) if info and getattr(info, "length", None) else 0
+    if seconds <= 0:
+        return "--:--"
+    minutes, remainder = divmod(seconds, 60)
+    return f"{minutes}:{remainder:02d}"
 
 
 def _video_preview(path: Path, max_size: tuple[int, int]) -> bytes | None:
