@@ -525,10 +525,9 @@ def _message_xhtml(
     if message.text.strip():
         body.append(f'<div class="text">{_format_text(message.text)}</div>')
     time_label = html.escape(_format_clock(message.timestamp))
-    ticks = '<span class="ticks">✓✓</span>' if message.is_outgoing else ""
     inner = (
         f"{name_html}{''.join(body)}"
-        f'<div class="meta"><span class="time">{time_label}</span>{ticks}</div>'
+        f'<div class="meta"><span class="time">{time_label}</span></div>'
     )
     return _bubble_block(side, bubble_cls, inner)
 
@@ -893,8 +892,8 @@ _CONTAINER_XML = """<?xml version="1.0" encoding="utf-8"?>
 _EPUB_CSS = """
 body {
   font-family: sans-serif;
-  font-size: 1em;
-  line-height: 1.35;
+  font-size: 0.84em;
+  line-height: 1.25;
 }
 .cover-body {
   text-align: center;
@@ -906,67 +905,63 @@ body {
 .chapter-title {
   text-align: center;
   font-size: 1.1em;
-  margin: 0 0 12px 0;
+  margin: 0 0 10px 0;
 }
 .date-chip, .notice {
   text-align: center;
-  font-size: 0.8em;
-  margin: 12px 10%;
-  padding: 4px 8px;
-  background-color: #eeeeee;
-  border: 1px solid #cccccc;
+  font-size: 0.82em;
+  margin: 8px 10%;
+  padding: 3px 8px;
+  background-image: -webkit-linear-gradient(rgba(142, 142, 147, 0.18), rgba(142, 142, 147, 0.18));
+  background-image: linear-gradient(rgba(142, 142, 147, 0.18), rgba(142, 142, 147, 0.18));
+  border: 1px solid rgba(142, 142, 147, 0.35);
+  border-radius: 10px;
 }
 .notice.encryption {
   text-align: left;
 }
 .row {
-  margin: 6px 0;
+  margin: 4px 0;
 }
 .bubble {
-  padding: 8px 10px;
-  border: 1px solid #cccccc;
+  display: block;
+  width: -webkit-fit-content;
+  width: fit-content;
+  max-width: 82%;
+  box-sizing: border-box;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+  padding: 5px 10px;
+  border: 1px solid rgba(160, 160, 165, 0.38);
+  border-radius: 14px;
 }
 .row.in .bubble {
-  margin-right: 16%;
-  background-color: #e6e6e6;
+  margin-right: auto;
+  background-image: -webkit-linear-gradient(rgba(160, 160, 165, 0.24), rgba(160, 160, 165, 0.24));
+  background-image: linear-gradient(rgba(160, 160, 165, 0.24), rgba(160, 160, 165, 0.24));
 }
 .row.out .bubble {
-  margin-left: 16%;
-  background-color: #d9fdd3;
-  border-color: #b7e0b0;
+  margin-left: auto;
+  background-image: -webkit-linear-gradient(rgba(37, 211, 102, 0.26), rgba(37, 211, 102, 0.26));
+  background-image: linear-gradient(rgba(37, 211, 102, 0.26), rgba(37, 211, 102, 0.26));
+  border-color: rgba(37, 211, 102, 0.45);
 }
 .sender {
-  font-size: 0.85em;
+  font-size: 0.88em;
   font-weight: bold;
-  margin-bottom: 2px;
+  margin-bottom: 1px;
 }
 .meta {
   text-align: right;
-  font-size: 0.7em;
-  margin-top: 3px;
+  font-size: 0.72em;
+  margin-top: 1px;
 }
 .media img, .media video {
   max-width: 100%;
   height: auto;
+  border-radius: 8px;
 }
 .audio-duration, .file-kind, .file-note, .call-sub {
-  font-size: 0.8em;
-}
-:root[__ibooks_internal_theme*="Gray"] .row.in .bubble,
-:root[__ibooks_internal_theme*="Night"] .row.in .bubble {
-  background: -webkit-linear-gradient(#3a3a3c, #3a3a3c);
-  border-color: #666666;
-}
-:root[__ibooks_internal_theme*="Gray"] .row.out .bubble,
-:root[__ibooks_internal_theme*="Night"] .row.out .bubble {
-  background: -webkit-linear-gradient(#1c3d2e, #1c3d2e);
-  border-color: #2d6a4f;
-}
-:root[__ibooks_internal_theme*="Gray"] .date-chip,
-:root[__ibooks_internal_theme*="Gray"] .notice,
-:root[__ibooks_internal_theme*="Night"] .date-chip,
-:root[__ibooks_internal_theme*="Night"] .notice {
-  background: -webkit-linear-gradient(#3a3a3c, #3a3a3c);
-  border-color: #666666;
+  font-size: 0.82em;
 }
 """

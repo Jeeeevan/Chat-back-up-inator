@@ -75,7 +75,8 @@ def test_archive_epub_creates_valid_weekly_chapters_and_media(tmp_path: Path) ->
         assert "August 2021" in nav
         css = epub.read("OEBPS/styles/chat.css").decode("utf-8")
         assert "prefers-color-scheme" not in css
-        assert "__ibooks_internal_theme" in css
+        assert "linear-gradient(" in css
+        assert "border-radius:" in css
         assert "color: #111111" not in css
         assert "color: #f2f2f7" not in css
         opf = epub.read("OEBPS/content.opf").decode("utf-8")
