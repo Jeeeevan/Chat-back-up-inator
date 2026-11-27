@@ -21,7 +21,6 @@ from .media import (
     VIDEO_EXTENSIONS,
     UnsafeArchiveError,
     audio_duration,
-    audio_duration_bytes,
     validate_zip_members,
 )
 from .models import Chat, Message
@@ -30,6 +29,7 @@ from .parser import parse_zip_export
 _URL_PATTERN = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 _STORED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | {".opus", ".m4a", ".mp3", ".aac"}
+_EMBEDDABLE_MEDIA_TYPES = {"image", "video", "audio"}
 _STREAM_CHUNK = 1024 * 1024
 _MAX_MESSAGES_PER_CHAPTER = 400
 _MAX_IMAGE_EDGE = 1280
@@ -146,15 +146,30 @@ def _write_epub(
     date_span = _format_date_span(visible_items)
     cover_bytes = _build_cover_png(book_title, date_span, len(visible_items), wallpaper_path)
 
-    total = max(len(visible_items), 1)
-    done = 0
+    total_items = max(len(visible_items), 1)
+    has_media = bool(aliases)
+    done_items = 0
+
+    def emit_progress(units: int) -> None:
+        if progress:
+            progress(min(max(units, 0), 1000), 1000)
 
     try:
-        with tempfile.TemporaryDirectory(prefix="wa-epub-media-") as media_temp:
+        staging_parent = output_path.parent.resolve()
+        staging_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="wa-epub-media-", dir=str(staging_parent)) as media_temp:
             if on_stage:
                 on_stage("Preparing media…")
             media_names, staged = _stage_media(
-                aliases, Path(media_temp), source_zip, cancelled
+                aliases,
+                Path(media_temp),
+                source_zip,
+                cancelled,
+                on_progress=(
+                    (lambda done, total: emit_progress(round(done * 450 / max(total, 1))))
+                    if has_media
+                    else None
+                ),
             )
 
             with zipfile.ZipFile(
@@ -168,7 +183,7 @@ def _write_epub(
                 epub.writestr("META-INF/container.xml", _CONTAINER_XML)
                 epub.writestr("OEBPS/styles/chat.css", _EPUB_CSS)
                 epub.writestr("OEBPS/images/cover.png", cover_bytes, compress_type=zipfile.ZIP_STORED)
-                epub.writestr("OEBPS/cover.xhtml", _cover_xhtml(book_title, date_span, len(visible_items)))
+                epub.writestr("OEBPS/cover.xhtml", _cover_xhtml(book_title))
 
                 if on_stage:
                     on_stage("Writing EPUB chapters…")
@@ -184,16 +199,19 @@ def _write_epub(
                         chap_title,
                         items,
                         media_names,
-                        source_zip,
+                        staged,
                     )
                     epub.writestr(f"OEBPS/{href}", xhtml.encode("utf-8"))
-                    done += len(items)
-                    if progress:
-                        progress(done, total)
+                    done_items += len(items)
+                    if has_media:
+                        emit_progress(450 + round(done_items * 150 / total_items))
+                    else:
+                        emit_progress(round(done_items * 1000 / total_items))
 
-                if on_stage:
+                if on_stage and staged:
                     on_stage("Packing media into EPUB…")
                 media_manifest: list[tuple[str, str, str]] = []
+                total_staged = max(len(staged), 1)
                 for media_counter, (name, packed) in enumerate(staged.items(), start=1):
                     if cancelled and cancelled():
                         raise ExportCancelledError("Export cancelled.")
@@ -206,6 +224,7 @@ def _write_epub(
                     # write() puts CRC and sizes in the local header. Apple Books
                     # rejects ZIP streaming data descriptors and forced ZIP64 extras.
                     epub.write(packed, f"OEBPS/{href}", compress_type=compress)
+                    emit_progress(600 + round(media_counter * 400 / total_staged))
 
                 epub.writestr("OEBPS/nav.xhtml", _nav_xhtml(book_title, chapter_entries).encode("utf-8"))
                 epub.writestr("OEBPS/toc.ncx", _toc_ncx(book_id, book_title, chapter_entries).encode("utf-8"))
@@ -219,6 +238,7 @@ def _write_epub(
                         media_items=media_manifest,
                     ).encode("utf-8"),
                 )
+                emit_progress(1000)
     except ExportCancelledError:
         output_path.unlink(missing_ok=True)
         raise
@@ -231,7 +251,11 @@ def _collect_media_aliases(
     used: set[str] = set()
     for index, message in items:
         attachment = message.attachment
-        if attachment is None or not attachment.available:
+        if (
+            attachment is None
+            or not attachment.available
+            or attachment.media_type not in _EMBEDDABLE_MEDIA_TYPES
+        ):
             continue
         if attachment.path is not None:
             name = _unique_media_name(attachment.path.name, used)
@@ -248,34 +272,41 @@ def _stage_media(
     media_root: Path,
     source_zip: zipfile.ZipFile | None,
     cancelled: Callable[[], bool] | None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[dict[int, str], dict[str, Path]]:
-    """Copy media to a temp folder, downscale photos, and return final EPUB names."""
+    """Stage media without duplicate copies, downscale photos, and return final EPUB names."""
     media_root.mkdir(parents=True, exist_ok=True)
     names: dict[int, str] = {}
     staged: dict[str, Path] = {}
     used: set[str] = set()
-    source_files: dict[str, Path] = {}
+    source_names: dict[str, str] = {}
+    unique_total = len({str(source) for _orig, source in aliases.values()})
+    done = 0
 
     for index, (original_name, source) in aliases.items():
         key = str(source)
-        if key not in source_files:
+        if key not in source_names:
             if cancelled and cancelled():
                 raise ExportCancelledError("Export cancelled.")
-            raw = media_root / f"src-{len(source_files)}-{Path(original_name).name}"
             if isinstance(source, Path):
-                shutil.copyfile(source, raw)
+                packed = _optimize_epub_image(
+                    source, dest_dir=media_root, stem=f"img-{len(source_names)}"
+                )
             elif source_zip is not None:
+                raw = media_root / f"src-{len(source_names)}-{Path(original_name).name}"
                 _copy_zip_member(source_zip, source, raw, cancelled)
+                packed = _optimize_epub_image(raw)
+                if packed != raw:
+                    raw.unlink(missing_ok=True)
             else:
                 continue
-            source_files[key] = _optimize_epub_image(raw)
-        packed = source_files[key]
-        name = _unique_media_name(f"{Path(original_name).stem}{packed.suffix}", used)
-        dest = media_root / name
-        if packed.resolve() != dest.resolve():
-            shutil.copyfile(packed, dest)
-        staged[name] = dest
-        names[index] = name
+            name = _unique_media_name(f"{Path(original_name).stem}{packed.suffix}", used)
+            staged[name] = packed
+            source_names[key] = name
+            done += 1
+            if on_progress:
+                on_progress(done, unique_total)
+        names[index] = source_names[key]
     return names, staged
 
 
@@ -293,7 +324,12 @@ def _copy_zip_member(
             out.write(chunk)
 
 
-def _optimize_epub_image(path: Path) -> Path:
+def _optimize_epub_image(
+    path: Path,
+    *,
+    dest_dir: Path | None = None,
+    stem: str | None = None,
+) -> Path:
     """Downscale photos and convert exotic formats so Apple Books can reopen the book."""
     if path.suffix.casefold() not in IMAGE_EXTENSIONS:
         return path
@@ -302,11 +338,11 @@ def _optimize_epub_image(path: Path) -> Path:
             image = ImageOps.exif_transpose(image)
             if max(image.size) > _MAX_IMAGE_EDGE:
                 image.thumbnail((_MAX_IMAGE_EDGE, _MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)
-            if image.mode not in {"RGB", "L"}:
+            if image.mode != "RGB":
                 image = image.convert("RGB")
-            elif image.mode == "L":
-                image = image.convert("RGB")
-            dest = path.with_suffix(".jpg")
+            target_dir = dest_dir or path.parent
+            target_stem = stem or path.stem
+            dest = target_dir / f"{target_stem}.jpg"
             image.save(dest, "JPEG", quality=82, optimize=True)
             return dest
     except (OSError, ValueError):
@@ -423,7 +459,7 @@ def _render_chapter_xhtml(
     chapter_title: str,
     items: list[tuple[int, Message]],
     media_names: dict[int, str],
-    source_zip: zipfile.ZipFile | None,
+    staged_paths: dict[str, Path],
 ) -> str:
     parts: list[str] = [
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -441,16 +477,16 @@ def _render_chapter_xhtml(
     ]
     current_date = None
     previous: Message | None = None
-    for pos, (index, message) in enumerate(items):
+    for index, message in items:
         msg_date = message.timestamp.date()
         if msg_date != current_date:
             current_date = msg_date
             parts.append(f'<p class="date-chip">{html.escape(_format_day(message.timestamp))}</p>\n')
             previous = None
         grouped = _same_bubble_chain(previous, message)
-        nxt = items[pos + 1][1] if pos + 1 < len(items) else None
-        tailed = not _same_bubble_chain(message, nxt)
-        parts.append(_message_xhtml(chat, message, media_names.get(index), grouped, tailed, source_zip))
+        media_name = media_names.get(index)
+        staged_path = staged_paths.get(media_name) if media_name else None
+        parts.append(_message_xhtml(chat, message, media_name, grouped, staged_path))
         previous = message
     parts.append("</div>\n</body>\n</html>\n")
     return "".join(parts)
@@ -461,8 +497,7 @@ def _message_xhtml(
     message: Message,
     media_name: str | None,
     grouped: bool,
-    tailed: bool,
-    source_zip: zipfile.ZipFile | None,
+    staged_path: Path | None,
 ) -> str:
     if message.kind == "encryption":
         return (
@@ -473,10 +508,10 @@ def _message_xhtml(
     if message.kind == "system":
         return f'<p class="notice system">{_format_text(message.text or "System message")}</p>\n'
     if message.kind == "call":
-        return _call_xhtml(message, grouped)
+        return _call_xhtml(message)
 
     side = "out" if message.is_outgoing else "in"
-    bubble_cls = f"bubble {side}" + (" tailed" if tailed else "")
+    bubble_cls = f"bubble {side}"
     show_name = (
         not message.is_outgoing
         and not grouped
@@ -486,7 +521,7 @@ def _message_xhtml(
     name_html = f'<div class="sender">{html.escape(message.sender)}</div>' if show_name else ""
     body: list[str] = []
     if message.attachment:
-        body.append(_attachment_xhtml(message, media_name, source_zip))
+        body.append(_attachment_xhtml(message, media_name, staged_path))
     if message.text.strip():
         body.append(f'<div class="text">{_format_text(message.text)}</div>')
     time_label = html.escape(_format_clock(message.timestamp))
@@ -498,7 +533,7 @@ def _message_xhtml(
     return _bubble_block(side, bubble_cls, inner)
 
 
-def _call_xhtml(message: Message, grouped: bool) -> str:  # noqa: ARG001
+def _call_xhtml(message: Message) -> str:
     raw = message.text.strip()
     lowered = raw.casefold()
     missed = lowered.startswith("missed ")
@@ -527,11 +562,18 @@ def _bubble_block(side: str, bubble_cls: str, inner: str) -> str:
 def _attachment_xhtml(
     message: Message,
     media_name: str | None,
-    source_zip: zipfile.ZipFile | None,
+    staged_path: Path | None,
 ) -> str:
     attachment = message.attachment
     assert attachment is not None
     kind = attachment.media_type
+    if kind not in _EMBEDDABLE_MEDIA_TYPES:
+        label = {"document": "DOCUMENT", "archive": "ARCHIVE", "file": "FILE"}.get(kind, kind.upper())
+        note = "" if attachment.available else '<div class="file-note">Media not included in export</div>'
+        return (
+            f'<div class="file"><div class="file-kind">{html.escape(label)}</div>'
+            f'<div class="file-name">{html.escape(attachment.display_name)}</div>{note}</div>'
+        )
     href = f"../media/{html.escape(media_name, quote=True)}" if media_name else ""
     if not media_name:
         return (
@@ -551,27 +593,15 @@ def _attachment_xhtml(
             f'<a href="{href}">{html.escape(attachment.display_name)}</a>'
             "</video></div>"
         )
-    if kind == "audio":
-        if attachment.path:
-            duration = audio_duration(attachment.path)
-        elif source_zip is not None and attachment.archive_member is not None:
-            duration = audio_duration_bytes(
-                source_zip.read(attachment.archive_member), attachment.display_name
-            )
-        else:
-            duration = "--:--"
-        return (
-            '<div class="audio">'
-            f'<audio controls="controls" preload="metadata" src="{href}">'
-            f'<a href="{href}">{html.escape(attachment.display_name)}</a>'
-            "</audio>"
-            f'<div class="audio-duration">Voice note · {html.escape(duration)}</div>'
-            "</div>"
-        )
-    label = {"document": "DOCUMENT", "archive": "ARCHIVE", "file": "FILE"}.get(kind, kind.upper())
+    audio_path = staged_path or attachment.path
+    duration = audio_duration(audio_path) if audio_path is not None else "--:--"
     return (
-        f'<div class="file"><div class="file-kind">{html.escape(label)}</div>'
-        f'<div class="file-name">{html.escape(attachment.display_name)}</div></div>'
+        '<div class="audio">'
+        f'<audio controls="controls" preload="metadata" src="{href}">'
+        f'<a href="{href}">{html.escape(attachment.display_name)}</a>'
+        "</audio>"
+        f'<div class="audio-duration">Voice note · {html.escape(duration)}</div>'
+        "</div>"
     )
 
 
@@ -663,7 +693,7 @@ def _draw_centered(
     draw.text((x - w / 2, y - h / 2), text, font=font, fill=fill)
 
 
-def _cover_xhtml(title: str, date_span: str, message_count: int) -> str:
+def _cover_xhtml(title: str) -> str:
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         "<!DOCTYPE html>\n"
@@ -711,9 +741,6 @@ def _nav_xhtml(title: str, chapters: list[tuple[str, str, str]]) -> str:
         "<body>\n"
         '<nav epub:type="toc" id="toc">\n'
         "  <h1>Contents</h1>\n"
-        f'  <p class="toc-title">{html.escape(title)}</p>\n'
-        '  <p class="toc-note">In Apple Books, tap Aa to switch White or Night. '
-        "Night inverts this book automatically.</p>\n"
         "  <ol>\n"
         f"{items}\n"
         "  </ol>\n"
@@ -868,44 +895,35 @@ body {
   font-family: sans-serif;
   font-size: 1em;
   line-height: 1.35;
-  color: #111111;
 }
 .cover-body {
   text-align: center;
 }
 .cover-img {
-  width: 100%;
+  max-width: 100%;
+  height: auto;
 }
-.chapter-title, .toc-title {
+.chapter-title {
   text-align: center;
   font-size: 1.1em;
   margin: 0 0 12px 0;
-}
-.toc-note {
-  text-align: center;
-  font-size: 0.85em;
-  color: #555555;
-  margin: 0 12px 16px 12px;
 }
 .date-chip, .notice {
   text-align: center;
   font-size: 0.8em;
   margin: 12px 10%;
   padding: 4px 8px;
-  color: #333333;
   background-color: #eeeeee;
   border: 1px solid #cccccc;
 }
 .notice.encryption {
   text-align: left;
-  color: #7a5b00;
 }
 .row {
   margin: 6px 0;
 }
 .bubble {
   padding: 8px 10px;
-  color: #111111;
   border: 1px solid #cccccc;
 }
 .row.in .bubble {
@@ -918,34 +936,37 @@ body {
   border-color: #b7e0b0;
 }
 .sender {
-  color: #0b6e4f;
   font-size: 0.85em;
   font-weight: bold;
   margin-bottom: 2px;
 }
-.text {
-  color: #111111;
-}
-.link {
-  color: #0b57d0;
-}
 .meta {
   text-align: right;
   font-size: 0.7em;
-  color: #555555;
   margin-top: 3px;
 }
-.ticks {
-  color: #1a7f4b;
-}
 .media img, .media video {
-  width: 100%;
+  max-width: 100%;
+  height: auto;
 }
 .audio-duration, .file-kind, .file-note, .call-sub {
   font-size: 0.8em;
-  color: #555555;
 }
-.call.missed .call-title {
-  color: #b00020;
+:root[__ibooks_internal_theme*="Gray"] .row.in .bubble,
+:root[__ibooks_internal_theme*="Night"] .row.in .bubble {
+  background: -webkit-linear-gradient(#3a3a3c, #3a3a3c);
+  border-color: #666666;
+}
+:root[__ibooks_internal_theme*="Gray"] .row.out .bubble,
+:root[__ibooks_internal_theme*="Night"] .row.out .bubble {
+  background: -webkit-linear-gradient(#1c3d2e, #1c3d2e);
+  border-color: #2d6a4f;
+}
+:root[__ibooks_internal_theme*="Gray"] .date-chip,
+:root[__ibooks_internal_theme*="Gray"] .notice,
+:root[__ibooks_internal_theme*="Night"] .date-chip,
+:root[__ibooks_internal_theme*="Night"] .notice {
+  background: -webkit-linear-gradient(#3a3a3c, #3a3a3c);
+  border-color: #666666;
 }
 """

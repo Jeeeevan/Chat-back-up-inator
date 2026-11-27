@@ -1,8 +1,8 @@
 # WhatsApp Chat Exporter
 
-A Windows desktop app that converts a WhatsApp **Export chat** ZIP into a
-mobile-shaped **PDF** or a WhatsApp-style **HTML ZIP** that plays media in any
-browser, including iPhone Safari.
+A Windows desktop app that converts a WhatsApp **Export chat** ZIP into an
+Apple Books **EPUB**, a WhatsApp-style **HTML ZIP** that plays media in any
+browser, or a mobile-shaped **PDF**.
 
 ## Setup
 
@@ -17,8 +17,16 @@ python main.py
 
 In WhatsApp, export a chat **with media**, keep the resulting ZIP unchanged,
 then select it in the app. Choose which detected participant represents you;
-those messages are rendered as green, right-aligned bubbles. Choose PDF or
-HTML ZIP as the output format.
+those messages are rendered as green, right-aligned bubbles. Choose EPUB, HTML
+ZIP, or PDF as the output format.
+
+## EPUB (Apple Books)
+
+The EPUB 3 file opens with one tap in Apple Books on iPhone, iPad, and Mac.
+Messages are grouped into weekly chapters (split at 400 messages per part) with
+a cover page and Contents index. Photos are downscaled to fit cleanly, and
+videos/audio play inline; non-viewable attachments (PDFs, Office docs, archives)
+are shown as file cards without bloating the book.
 
 ## HTML ZIP
 

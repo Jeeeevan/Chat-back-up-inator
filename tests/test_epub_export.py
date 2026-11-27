@@ -75,7 +75,9 @@ def test_archive_epub_creates_valid_weekly_chapters_and_media(tmp_path: Path) ->
         assert "August 2021" in nav
         css = epub.read("OEBPS/styles/chat.css").decode("utf-8")
         assert "prefers-color-scheme" not in css
-        assert "#111111" in css
+        assert "__ibooks_internal_theme" in css
+        assert "color: #111111" not in css
+        assert "color: #f2f2f7" not in css
         opf = epub.read("OEBPS/content.opf").decode("utf-8")
         assert 'idref="nav"' in opf
 
@@ -129,3 +131,62 @@ def test_archive_epub_cleans_up_when_cancelled(tmp_path: Path) -> None:
         raise AssertionError("Expected ExportCancelledError")
 
     assert not out.exists()
+
+
+def test_epub_skips_non_media_attachments_and_deduplicates_media(tmp_path: Path) -> None:
+    photo = tmp_path / "photo.jpg"
+    Image.new("RGB", (120, 90), (20, 60, 140)).save(photo)
+    doc = tmp_path / "notes.pdf"
+    doc.write_bytes(b"%PDF-1.4 fake pdf")
+
+    source_zip = tmp_path / "WhatsApp Chat - Friend.zip"
+    with ZipFile(source_zip, "w") as zf:
+        zf.writestr(
+            "_chat.txt",
+            "[30/07/21, 9:40:00 PM] Me: \u200e<attached: photo.jpg>\n"
+            "[30/07/21, 9:41:00 PM] Friend: \u200e<attached: photo.jpg>\n"
+            "[30/07/21, 9:42:00 PM] Friend: \u200e<attached: notes.pdf>\n",
+        )
+        zf.write(photo, "photo.jpg")
+        zf.write(doc, "notes.pdf")
+
+    out = tmp_path / "chat.epub"
+    progress_updates: list[tuple[int, int]] = []
+    render_archive_epub(
+        source_zip,
+        out,
+        "Me",
+        WALLPAPER,
+        lambda done, total: progress_updates.append((done, total)),
+    )
+
+    with _assert_valid_epub(out) as epub:
+        media_entries = [n for n in epub.namelist() if n.startswith("OEBPS/media/")]
+        assert media_entries == ["OEBPS/media/photo.jpg"]
+        opf = epub.read("OEBPS/content.opf").decode("utf-8")
+        assert "notes.pdf" not in opf
+        chapter = epub.read("OEBPS/chapters/2021-W30.xhtml").decode("utf-8")
+        assert "notes.pdf" in chapter
+        assert "DOCUMENT" in chapter
+        assert "Media not included in export" not in chapter
+
+    percents = [round(done * 100 / total) for done, total in progress_updates]
+    assert percents[0] < 100
+    assert percents[-1] == 100
+
+
+def test_epub_splits_large_week_into_parts(tmp_path: Path) -> None:
+    messages = [
+        Message(datetime(2026, 10, 26, 10, 0), "Friend", f"msg {i}")
+        for i in range(405)
+    ]
+    chat = Chat(title="Friend", participants=["Me", "Friend"], messages=messages)
+    out = tmp_path / "split.epub"
+    render_chat_epub(chat, out, WALLPAPER)
+
+    with _assert_valid_epub(out) as epub:
+        names = set(epub.namelist())
+        assert "OEBPS/chapters/2026-W44.xhtml" in names
+        assert "OEBPS/chapters/2026-W44-p2.xhtml" in names
+        nav = epub.read("OEBPS/nav.xhtml").decode("utf-8")
+        assert "(Part 2)" in nav
